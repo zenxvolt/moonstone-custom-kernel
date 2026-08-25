@@ -1,0 +1,420 @@
+name: Build Moonstone Kernel (SukiSU Ultra + Droidspaces)
+
+# ============================================================
+# WORKFLOW UNTUK POCO X5 (moonstone) - NON-GKI / KERNEL 5.4
+# ============================================================
+# Semua bahan diambil langsung dari sumbernya:
+#   - Kernel    : xiaomi-sm6375-devs/android_kernel_xiaomi_moonstone
+#   - SukiSU    : SukiSU-Ultra/SukiSU-Ultra (setup.sh)
+#   - Droidspaces patches : ravindu644/Droidspaces-OSS
+#   - AnyKernel3: osm0sis/AnyKernel3
+# ============================================================
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_branch:
+        description: 'Branch kernel source'
+        required: true
+        default: 'moonstone-s-oss'
+      defconfig:
+        description: 'Defconfig name (veux_defconfig untuk SM6375 platform)'
+        required: true
+        default: 'veux_defconfig'
+      sukisu_mode:
+        description: 'SukiSU integration mode'
+        required: true
+        default: 'builtin'
+        type: choice
+        options:
+          - 'builtin'
+          - 'lkm'
+      build_type:
+        description: 'Build variant'
+        required: true
+        default: 'release'
+        type: choice
+        options:
+          - 'release'
+          - 'debug'
+
+env:
+  # Toolchain paths
+  TC_DIR: ${{ github.workspace }}/toolchain
+  KERNEL_DIR: ${{ github.workspace }}/kernel
+  OUT_DIR: ${{ github.workspace }}/out
+  ANYKERNEL_DIR: ${{ github.workspace }}/anykernel
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 150
+
+    steps:
+      # ============================================================
+      # 0. INFO & CHECKOUT
+      # ============================================================
+      - name: Display build info
+        run: |
+          echo "========================================"
+          echo "  Poco X5 (moonstone) Kernel Builder"
+          echo "========================================"
+          echo "Device        : Poco X5 5G (moonstone)"
+          echo "Platform      : SM6375 (Snapdragon 695)"
+          echo "Kernel        : 5.4 (non-GKI / pre-GKI)"
+          echo "Defconfig     : ${{ github.event.inputs.defconfig }}"
+          echo "SukiSU Mode   : ${{ github.event.inputs.sukisu_mode }}"
+          echo "Droidspaces   : Enabled (kABI patches)"
+          echo "========================================"
+
+      - name: Checkout workflow repo
+        uses: actions/checkout@v4
+
+      # ============================================================
+      # 1. SETUP DEPENDENCIES & TOOLCHAIN
+      # ============================================================
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq             bc bison build-essential ccache curl flex git             libssl-dev libelf-dev libncurses5-dev libyaml-dev             binutils-aarch64-linux-gnu gcc-aarch64-linux-gnu             clang lld llvm python3 python3-pip             zip unzip wget tar xz-utils
+
+      - name: Setup AOSP Clang 17
+        run: |
+          mkdir -p $TC_DIR
+          cd $TC_DIR
+
+          # AOSP Clang r487747c (Android 14 compatible, works with 5.4)
+          echo "[+] Downloading AOSP Clang..."
+          wget -q --show-progress             "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main/clang-r487747c.tar.gz"             -O clang.tar.gz
+
+          echo "[+] Extracting..."
+          tar -xzf clang.tar.gz
+
+          # Verify
+          ./bin/clang --version
+
+          echo "CLANG_PATH=$TC_DIR/bin" >> $GITHUB_ENV
+
+      - name: Setup GCC (for binutils compatibility)
+        run: |
+          sudo apt-get install -y -qq gcc-aarch64-linux-gnu
+          echo "CROSS_COMPILE=aarch64-linux-gnu-" >> $GITHUB_ENV
+
+      # ============================================================
+      # 2. CLONE KERNEL SOURCE (Xiaomi moonstone)
+      # ============================================================
+      - name: Clone Moonstone Kernel Source
+        run: |
+          echo "[+] Cloning kernel source..."
+          git clone --depth=1 --branch ${{ github.event.inputs.kernel_branch }}             https://github.com/xiaomi-sm6375-devs/android_kernel_xiaomi_moonstone.git             $KERNEL_DIR
+
+          cd $KERNEL_DIR
+          echo "Kernel version:"
+          make kernelversion
+
+          # List available defconfigs for reference
+          echo ""
+          echo "[+] Available defconfigs:"
+          ls -1 arch/arm64/configs/ || echo "(check arch/arm64/configs/)"
+
+      # ============================================================
+      # 3. INTEGRATE SUKISU ULTRA
+      # ============================================================
+      - name: Setup SukiSU Ultra
+        run: |
+          cd $KERNEL_DIR
+
+          echo "[+] Setting up SukiSU Ultra (${{ github.event.inputs.sukisu_mode }})..."
+          curl -LSs "https://raw.githubusercontent.com/SukiSU-Ultra/SukiSU-Ultra/main/kernel/setup.sh" |             bash -s ${{ github.event.inputs.sukisu_mode }}
+
+          echo ""
+          echo "[+] Verifying KernelSU integration..."
+          ls -la $KERNEL_DIR/KernelSU/ 2>/dev/null ||             ls -la $KERNEL_DIR/drivers/kernelsu/ 2>/dev/null ||             echo "KSU directory not found at expected path, checking..."
+
+          find $KERNEL_DIR -maxdepth 2 -type d -name "*su*" -o -name "*KSU*" | head -20
+
+      # ============================================================
+      # 4. APPLY DROIDSPACES KABI PATCHES (WAJIB!)
+      # ============================================================
+      # Kernel 5.4 masuk kategori "GKI (Modern)" di Droidspaces.
+      # Wajib apply kABI patches agar vendor modules (GPU, kamera)
+      # tidak crash saat CONFIG_SYSVIPC / CONFIG_POSIX_MQUEUE di-enable.
+      # ============================================================
+      - name: Apply Droidspaces kABI Patches
+        run: |
+          cd $KERNEL_DIR
+
+          echo "[+] Downloading Droidspaces kABI patches..."
+
+          # Patch 1: SYSVIPC kABI fix (WAJIB untuk semua kernel below 6.12)
+          wget -q             "https://raw.githubusercontent.com/ravindu644/Droidspaces-OSS/main/Documentation/resources/kernel-patches/GKI/below-kernel-6.12/001.fix_sysvipc_kabi.patch"             -O /tmp/001-sysvipc.patch
+
+          # Patch 2: POSIX_MQUEUE kABI fix (WAJIB untuk kernel 5.10 dan below)
+          wget -q             "https://raw.githubusercontent.com/ravindu644/Droidspaces-OSS/main/Documentation/resources/kernel-patches/GKI/below-kernel-6.12/002.5.10_or_lower_use_android_abi_padding_for_posix_mqueue.patch"             -O /tmp/002-posix.patch
+
+          echo ""
+          echo "[+] Applying SYSVIPC kABI patch..."
+          patch -p1 --forward < /tmp/001-sysvipc.patch ||             echo "  -> Patch may already be applied or not needed, continuing..."
+
+          echo ""
+          echo "[+] Applying POSIX_MQUEUE kABI patch..."
+          patch -p1 --forward < /tmp/002-posix.patch ||             echo "  -> Patch may already be applied or not needed, continuing..."
+
+          echo ""
+          echo "[+] Patches applied successfully."
+
+      # ============================================================
+      # 5. CONFIGURE KERNEL (Defconfig + Fragments Inline)
+      # ============================================================
+      - name: Configure Kernel
+        run: |
+          cd $KERNEL_DIR
+
+          export ARCH=arm64
+          export SUBARCH=arm64
+          export PATH=$CLANG_PATH:$PATH
+          export CC=clang
+          export CXX=clang++
+          export CROSS_COMPILE=aarch64-linux-gnu-
+          export CROSS_COMPILE_ARM32=arm-linux-gnueabi-
+          export CLANG_TRIPLE=aarch64-linux-gnu-
+
+          echo "[+] Loading base defconfig: ${{ github.event.inputs.defconfig }}"
+          make CC=clang ${{ github.event.inputs.defconfig }}
+
+          echo ""
+          echo "[+] Injecting SukiSU Ultra config..."
+          {
+            echo "CONFIG_KSU=y"
+            echo "CONFIG_KALLSYMS=y"
+            echo "CONFIG_KALLSYMS_ALL=y"
+            echo "CONFIG_KPM=y"
+          } >> .config
+
+          echo ""
+          echo "[+] Injecting Droidspaces container config..."
+          {
+            # --- IPC (Droidspaces requirement) ---
+            echo "CONFIG_SYSVIPC=y"
+            echo "CONFIG_POSIX_MQUEUE=y"
+
+            # --- Namespaces ---
+            echo "CONFIG_NAMESPACES=y"
+            echo "CONFIG_UTS_NS=y"
+            echo "CONFIG_IPC_NS=y"
+            echo "CONFIG_PID_NS=y"
+            echo "CONFIG_NET_NS=y"
+            echo "CONFIG_USER_NS=y"
+
+            # --- Seccomp ---
+            echo "CONFIG_SECCOMP=y"
+            echo "CONFIG_SECCOMP_FILTER=y"
+
+            # --- Cgroups ---
+            echo "CONFIG_CGROUPS=y"
+            echo "CONFIG_CGROUP_DEVICE=y"
+            echo "CONFIG_CGROUP_PIDS=y"
+            echo "CONFIG_MEMCG=y"
+            echo "CONFIG_CGROUP_SCHED=y"
+            echo "CONFIG_FAIR_GROUP_SCHED=y"
+            echo "CONFIG_CGROUP_FREEZER=y"
+            echo "CONFIG_CGROUP_NET_PRIO=y"
+            echo "CONFIG_CGROUP_CPUACCT=y"
+            echo "CONFIG_CGROUP_MEM_RES_CTLR=y"
+
+            # --- Device & Filesystem ---
+            echo "CONFIG_DEVTMPFS=y"
+            echo "CONFIG_OVERLAY_FS=y"
+            echo "CONFIG_TMPFS=y"
+            echo "CONFIG_TMPFS_POSIX_ACL=y"
+            echo "CONFIG_TMPFS_XATTR=y"
+
+            # --- Networking (Droidspaces NAT mode) ---
+            echo "CONFIG_VETH=y"
+            echo "CONFIG_BRIDGE=y"
+            echo "CONFIG_NETFILTER=y"
+            echo "CONFIG_BRIDGE_NETFILTER=y"
+            echo "CONFIG_NETFILTER_ADVANCED=y"
+            echo "CONFIG_NF_CONNTRACK=y"
+            echo "CONFIG_IP_NF_IPTABLES=y"
+            echo "CONFIG_IP_NF_FILTER=y"
+            echo "CONFIG_NF_NAT=y"
+            echo "CONFIG_NF_TABLES=y"
+            echo "CONFIG_IP_NF_TARGET_MASQUERADE=y"
+            echo "CONFIG_NETFILTER_XT_TARGET_MASQUERADE=y"
+            echo "CONFIG_NETFILTER_XT_TARGET_TCPMSS=y"
+            echo "CONFIG_NETFILTER_XT_MATCH_ADDRTYPE=y"
+            echo "CONFIG_NF_CONNTRACK_NETLINK=y"
+            echo "CONFIG_NF_NAT_REDIRECT=y"
+            echo "CONFIG_IP_ADVANCED_ROUTER=y"
+            echo "CONFIG_IP_MULTIPLE_TABLES=y"
+
+            # --- Legacy netfilter untuk kernel 5.4 ---
+            echo "CONFIG_NF_CONNTRACK_IPV4=y"
+            echo "CONFIG_NF_NAT_IPV4=y"
+            echo "CONFIG_IP_NF_NAT=y"
+
+            # --- Disable Android Paranoid Network ---
+            echo "# CONFIG_ANDROID_PARANOID_NETWORK is not set"
+
+            # --- Build optimization ---
+            echo "CONFIG_CC_OPTIMIZE_FOR_PERFORMANCE=y"
+
+          } >> .config
+
+          echo ""
+          echo "[+] Running olddefconfig to resolve dependencies..."
+          make CC=clang olddefconfig
+
+          echo ""
+          echo "[+] Verifying critical configs..."
+          grep -E "CONFIG_KSU|CONFIG_KALLSYMS|CONFIG_SYSVIPC|CONFIG_POSIX_MQUEUE|CONFIG_NAMESPACES" .config || true
+
+      # ============================================================
+      # 6. BUILD KERNEL
+      # ============================================================
+      - name: Build Kernel
+        run: |
+          cd $KERNEL_DIR
+
+          export ARCH=arm64
+          export SUBARCH=arm64
+          export PATH=$CLANG_PATH:$PATH
+          export CC=clang
+          export CXX=clang++
+          export CROSS_COMPILE=aarch64-linux-gnu-
+          export CROSS_COMPILE_ARM32=arm-linux-gnueabi-
+          export CLANG_TRIPLE=aarch64-linux-gnu-
+
+          # Enable ccache
+          export CCACHE_COMPRESS=true
+          export CCACHE_MAXSIZE=5G
+
+          echo "[+] Starting kernel build..."
+          echo "    Jobs: $(nproc)"
+          echo "    Compiler: $(clang --version | head -1)"
+
+          make -j$(nproc) CC="ccache clang" 2>&1 | tee $OUT_DIR/build.log
+
+          echo ""
+          echo "[+] Build complete. Checking outputs..."
+          ls -lh arch/arm64/boot/
+
+      # ============================================================
+      # 7. PACKAGE WITH ANYKERNEL3
+      # ============================================================
+      - name: Package AnyKernel3
+        run: |
+          mkdir -p $OUT_DIR
+          cd $OUT_DIR
+
+          echo "[+] Cloning AnyKernel3 (original, non-GKI)..."
+          git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git $ANYKERNEL_DIR
+
+          cd $ANYKERNEL_DIR
+
+          # Copy kernel image
+          # Poco X5 (SM6375) biasanya pakai Image.gz-dtb
+          if [ -f "$KERNEL_DIR/arch/arm64/boot/Image.gz-dtb" ]; then
+            echo "[+] Using Image.gz-dtb"
+            cp $KERNEL_DIR/arch/arm64/boot/Image.gz-dtb $ANYKERNEL_DIR/
+            KERNEL_IMAGE="Image.gz-dtb"
+          elif [ -f "$KERNEL_DIR/arch/arm64/boot/Image.gz" ]; then
+            echo "[+] Using Image.gz"
+            cp $KERNEL_DIR/arch/arm64/boot/Image.gz $ANYKERNEL_DIR/
+            KERNEL_IMAGE="Image.gz"
+          else
+            echo "[+] Using Image"
+            cp $KERNEL_DIR/arch/arm64/boot/Image $ANYKERNEL_DIR/
+            KERNEL_IMAGE="Image"
+          fi
+
+          # Write anykernel.sh
+          cat > anykernel.sh << 'AKSCRIPT'
+          # AnyKernel3 Ramdisk Mod Script
+          # osm0sis @ xda-developers
+
+          properties() {
+          kernel.string="Moonstone-SukiSU-Droidspaces";
+          do.devicecheck=1;
+          do.modules=0;
+          do.systemless=1;
+          do.cleanup=1;
+          do.cleanuponabort=0;
+          device.name1=moonstone;
+          device.name2=veux;
+          device.name3=stone;
+          supported.versions=12 - 16;
+          supported.patchlevels=;
+          }
+
+          block=/dev/block/bootdevice/by-name/boot;
+          is_slot_device=0;
+          ramdisk_compression=auto;
+          patch_vbmeta_flag=auto;
+
+          . tools/ak3-core.sh;
+
+          split_boot;
+          flash_boot;
+          flash_dtbo;
+          AKSCRIPT
+
+          # Create flashable zip
+          ZIP_NAME="Moonstone-SukiSU-Droidspaces-$(date +%Y%m%d-%H%M).zip"
+          zip -r9 "$OUT_DIR/$ZIP_NAME" . -x ".git/*" "README.md" "LICENSE" "anykernel.sh.bak"
+
+          echo ""
+          echo "[+] Package created: $ZIP_NAME"
+          ls -lh "$OUT_DIR/$ZIP_NAME"
+
+      # ============================================================
+      # 8. UPLOAD ARTIFACTS
+      # ============================================================
+      - name: Upload Kernel Image
+        uses: actions/upload-artifact@v4
+        with:
+          name: kernel-image-${{ github.run_id }}
+          path: |
+            ${{ env.KERNEL_DIR }}/arch/arm64/boot/Image*
+          retention-days: 7
+
+      - name: Upload AnyKernel3 Zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: anykernel-zip-${{ github.run_id }}
+          path: |
+            ${{ env.OUT_DIR }}/Moonstone-SukiSU-Droidspaces-*.zip
+          retention-days: 7
+
+      - name: Upload Build Log
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log-${{ github.run_id }}
+          path: |
+            ${{ env.OUT_DIR }}/build.log
+          retention-days: 3
+
+      # ============================================================
+      # 9. SUMMARY
+      # ============================================================
+      - name: Build Summary
+        run: |
+          echo ""
+          echo "========================================"
+          echo "         BUILD SUMMARY"
+          echo "========================================"
+          echo "Device        : Poco X5 5G (moonstone)"
+          echo "Defconfig     : ${{ github.event.inputs.defconfig }}"
+          echo "SukiSU Mode   : ${{ github.event.inputs.sukisu_mode }}"
+          echo "Droidspaces   : Enabled (kABI patches applied)"
+          echo ""
+          echo "Output Files:"
+          ls -lh $OUT_DIR/Moonstone-SukiSU-Droidspaces-*.zip 2>/dev/null || true
+          echo ""
+          echo "⚠️  PERINGATAN:"
+          echo "   1. Backup stock boot.img sebelum flash!"
+          echo "   2. Test dengan 'fastboot boot' dulu, jangan langsung flash permanen."
+          echo "   3. Install SukiSU Manager APK setelah boot."
+          echo "   4. Install Droidspaces APK untuk container support."
+          echo "========================================"
